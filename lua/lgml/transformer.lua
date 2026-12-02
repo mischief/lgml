@@ -1231,6 +1231,10 @@ function M:cache_size(opts)
 	end
 	if hp.ink then
 		s.dev[2] = s.dev[2] + ink.state_bytes(hp)
+		if self.dflash then
+			local per, fixed = require("lgml.dflash").cache_bytes(self.dflash, tk, tv)
+			s.dev[1], s.dev[2] = s.dev[1] + per, s.dev[2] + fixed
+		end
 	end
 	-- Token ids of the cells, for the n-gram input.
 	if hp.ple then
@@ -1256,6 +1260,9 @@ end
 -- @tparam integer rows the positions needed, at most cache.n_ctx
 -- @treturn boolean true when the cache or its pool grew
 function M:grow(cache, rows)
+	if cache.dflash then
+		require("lgml.dflash").grow(self.dflash, cache, rows)
+	end
 	if cache.pool then
 		assert(rows <= cache.n_ctx, "grow: past n_ctx")
 		return reserve(self, cache, rows)
@@ -1376,9 +1383,9 @@ end
 -- bytes of t: rings up to hi, and whole recurrent states.
 local function snap_parts(self, cache, rows, state, hi)
 	local parts = {}
-	local function add(t, n, row)
+	local function add(t, n, row, dense)
 		if n > 0 then
-			parts[#parts + 1] = { t, n, row }
+			parts[#parts + 1] = { t, n, row, dense }
 		end
 	end
 	for il, L in ipairs(self.layers) do
@@ -1422,6 +1429,15 @@ local function snap_parts(self, cache, rows, state, hi)
 			add(cache.mtp_h, cache.mtp_h:nbytes())
 		end
 	end
+	local dc = rows and cache.dflash
+	if dc then
+		for l = 1, #dc.k do
+			for _, t in ipairs({ dc.k[l], dc.v[l] }) do
+				local row = t:nbytes() // t:shape()[1]
+				add(t, rows * row, row, true)
+			end
+		end
+	end
 	local tok = rows and (cache.pool or cache).x
 	tok = tok and tok[0]
 	if tok then
@@ -1442,7 +1458,8 @@ local function copy_part(cache, p, buf, off, n, out)
 		end
 		return
 	end
-	for _, r in ipairs(runs(cache, 0, n)) do
+	-- A dense part holds rows by position, also in a pool sequence.
+	for _, r in ipairs(p[4] and { { 0, 0, n } } or runs(cache, 0, n)) do
 		if out then
 			t:to_host(buf, off + r[1] * row, r[2] * row, r[3] * row)
 		else
@@ -1521,6 +1538,9 @@ function M:restore(cache, snap, opts)
 			copy_part(cache, p, snap.buf, off, rows, false)
 		end
 		off = off + p[2]
+	end
+	if snap.full and cache.dflash then
+		cache.dflash.valid = rows
 	end
 	cache.n_past = rows
 	if state then
@@ -1656,6 +1676,9 @@ end
 -- opts.deepstack: k deepstack features follow each embd row; layer i
 -- (i <= k) adds feature i to its output (default 0).
 -- opts.mpos: 4 * n section-major rope positions, as of image tokens.
+-- opts.conv_hist: an Inkling pass of at most `lgml.inkling2.HIST_ROWS`
+-- tokens keeps its conv windows, so `rewind_conv` can go back to any of
+-- its rows.
 -- opts.causal: false lets the tokens of this pass see each other both
 -- ways, as llama.cpp does for gemma image tokens (default true).
 -- Text positions start at n_past + `cache.pos_delta` (default 0).
@@ -1688,6 +1711,10 @@ function M:inputs(ids, cache, opts)
 		pos = be:tensor("i32", { n }),
 		mask = be:tensor(mt, { n, n_attn }),
 	}
+	-- Inkling verify passes keep the conv windows for a rewind.
+	if opts.conv_hist and hp.ink and cache and n <= ink.HIST_ROWS then
+		inp.conv_hist = true
+	end
 	if hp.n_swa then
 		inp.mask_swa = be:tensor(mt, { n, n_swa_attn })
 	end
@@ -1737,6 +1764,9 @@ function M:replay_key(cache, n, opts)
 	local key = ("%d:%d:%d:%s:%s:%s:%s:%s:%s:%s"):format(n, n_attn, n_swa_attn, tostring(opts.flash_attn),
 	    opts.logits or "all", tostring(opts.hidden), tostring(opts.pool), tostring(opts.embd ~= nil),
 	    tostring(opts.causal ~= false), self.lora_key or "")
+	if opts.conv_hist and self.hp.ink and n <= ink.HIST_ROWS then
+		key = key .. ":h"
+	end
 	if opts.mpos or (opts.embd and opts.deepstack) then
 		key = key .. (":m%s.%d"):format(tostring(opts.mpos ~= nil), opts.embd and opts.deepstack or 0)
 	end
@@ -2509,6 +2539,15 @@ local function fill_batch(hp, inp, ids)
 		end
 	end
 	inp.pos:set(pos)
+end
+
+--- Set the recurrent state to the one after row m of the last pass,
+-- when that pass kept its conv windows (opts.conv_hist of `inputs`).
+--  table cache the cache
+--  integer m the rows of the last pass to keep
+-- @treturn boolean false when the model or the pass cannot rewind
+function M:rewind_conv(cache, m)
+	return self.hp.ink ~= nil and ink.rewind_conv(self, cache, m)
 end
 
 --- Tell if the model can run several pool sequences in one pass. Every

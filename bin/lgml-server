@@ -74,6 +74,7 @@ usage: lgml-server [-h] [-l addr] [-p port] [--fake] [-C config] [-m model] [-b 
                       ubatch, repeat_stop_tokens, reasoning_budget_tokens
                       (--reasoning-budget), speculative = true, false or
                       the most draft tokens (--spec), spec_mtp (--spec-mtp),
+                      spec_dspark (--spec-dspark),
                       spec_draft and spec_min_p (the guesses and gate of
                       an MTP head),
                       lora = "file[:scale]" or a
@@ -153,6 +154,8 @@ usage: lgml-server [-h] [-l addr] [-p port] [--fake] [-C config] [-m model] [-b 
                       model with an MTP layer drafts with it first
       --spec-mtp file an MTP gguf for the draft head of a qwen4exp model
                       (spec key spec_mtp)
+      --spec-dspark file  a DSpark draft gguf for an Inkling 2 model
+                      (spec key spec_dspark)
   -np, --parallel n   slots: the most sequences kept (default 4, or
                       fewer when their recurrent states and rings would
                       take more than a quarter of the pool); all
@@ -377,7 +380,7 @@ local function main(args)
 		["recipe="] = false, ["cache-ram="] = false, ["ctx-checkpoints="] = false,
 		["kv-initial="] = false, ["parallel="] = false, ["repeat-stop="] = false,
 		["reasoning-budget="] = false, ["ubatch="] = false,
-		["spec="] = false, ["spec-mtp="] = false,
+		["spec="] = false, ["spec-mtp="] = false, ["spec-dspark="] = false,
 		["lora="] = false, ["cors="] = false, ["vram="] = false, ["idle="] = false,
 		["mmproj="] = false, ["image-min-tokens="] = false, ["image-max-tokens="] = false,
 		["text-backend="] = false, ["state-dir="] = false, ["unknown-fields="] = false,

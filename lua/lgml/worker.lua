@@ -242,7 +242,7 @@ function M.fingerprint(opts)
 		local v = opts[k]
 		parts[#parts + 1] = k .. "=" .. (type(v) == "table" and table.concat(v, "\0") or tostring(v))
 	end
-	local files = { opts.m, opts.mmproj, opts["spec-mtp"] }
+	local files = { opts.m, opts.mmproj, opts["spec-mtp"], opts["spec-dspark"] }
 	for _, spec in ipairs(opts.lora or {}) do
 		files[#files + 1] = spec:match("^(.*):[%d.eE+-]+$") or spec
 	end

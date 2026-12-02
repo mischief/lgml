@@ -265,6 +265,12 @@ end
 -- Set rules.n_cpu_moe to the fewest expert layers on the CPU so the
 -- weights and the cache of the wanted context fit in free device memory.
 -- The per-sequence part of the cache counts once per slot.
+-- The DSpark gguf that the speculative options name, or nil.
+local function dspark_file(opts)
+	local so = opts.speculative
+	return type(so) == "table" and type(so.dspark) == "string" and so.dspark or nil
+end
+
 -- The MTP gguf that the speculative options name, or nil.
 local function mtp_file(opts)
 	local so = opts.speculative
@@ -285,7 +291,7 @@ local function auto_moe(be, rules, info, opts, n_slots)
 		local per, fixed = transformer.cache_size(shape, shape_copts(shape, opts))
 		local ctx = opts.n_ctx or math.min(hp.n_ctx, placement.AUTO_CTX)
 		local mmproj = 0
-		for _, extra in ipairs({ opts.mmproj or false, mtp_file(opts) or false }) do
+		for _, extra in ipairs({ opts.mmproj or false, mtp_file(opts) or false, dspark_file(opts) or false }) do
 			local st = extra and require("luv").fs_stat(extra)
 			mmproj = mmproj + (st and st.size or 0)
 		end
@@ -451,6 +457,8 @@ end
 --   the path of an MTP gguf for a qwen4exp model, or false to leave the
 --   MTP layer of the model file unused. A model with an MTP layer
 --   drafts with it first (see `lgml.spec.mtp`).
+--   `dspark`: the path of a DSpark draft gguf for an Inkling 2 model;
+--   it drafts first (see `lgml.dflash`).
 -- - `moe_cache`: an adaptive expert cache (see `lgml.xcache`): every
 --   routed expert stays in host memory, and device slots hold the most
 --   used ones. A number is the MiB of the slots; `"auto"` or true fills
@@ -499,6 +507,13 @@ function M.new(opts)
 		local dev, host = model.w:size()
 		L:info("weights placed", "device_mib", dev // 1048576, "cpu_mib", host // 1048576,
 		    "n_cpu_moe", rules.n_cpu_moe, "n_gpu_layers", rules.n_gpu_layers)
+	end
+	-- A DSpark draft rides on the target: load it before the caches.
+	if type(so) == "table" and so.dspark then
+		if not model.hp.ink then
+			error("speculative.dspark needs an Inkling 2 model")
+		end
+		model.dflash = require("lgml.dflash").load(model, so.dspark)
 	end
 	if xopts and not model.hp.n_expert then
 		L:warn("moe_cache needs a model with routed experts; ignored")
@@ -584,6 +599,11 @@ function M.new(opts)
 	so = type(so) == "table" and so or {}
 	e.spec_opts = { max = so.max or 16, ngram_min = so.ngram_min, ngram_max = so.ngram_max,
 	    drafter = so.drafter, adaptive = so.adaptive }
+	if not so.drafter and model.dflash then
+		e.spec_opts.drafter = function()
+			return require("lgml.dflash").drafter(model.dflash, { ngram_min = so.ngram_min, ngram_max = so.ngram_max })
+		end
+	end
 	if not so.drafter and model.mtp then
 		e.spec_opts.drafter = function(req)
 			local rs = type(req.speculative) == "table" and req.speculative or {}
@@ -2759,7 +2779,7 @@ function E:spec_start(req, prompt)
 		return nil
 	end
 	local drafter = o.drafter and o.drafter(req) or spec.lookup(o)
-	local sp = spec.session(drafter, self.spec_costs, { max = max, recurrent = self.model.recurrent,
+	local sp = spec.session(drafter, self.spec_costs, { max = max, recurrent = self.model.recurrent and not self.model.hp.ink,
 	    adaptive = o.adaptive })
 	sp.seq = table.move(prompt, 1, #prompt, 1, {})
 	-- A saved state from an earlier request does not fit this one.
@@ -2855,12 +2875,18 @@ function E:verify(sp, cache, toks, ids, np, drafts, smp, lim)
 	local model, nd = self.model, #drafts
 	local n0 = cache.n_past
 	local saved = nd > 0 and model.recurrent
+	-- An Inkling pass keeps its conv windows instead: a rejection sets
+	-- the state back to the last kept row, and nothing runs again.
+	local hist = saved and model.hp.ink ~= nil and #ids <= require("lgml.inkling2").HIST_ROWS
+	if hist then
+		saved = false
+	end
 	local t0 = lgml.clock()
 	if saved then
 		self.states = self.states or spec.state_copy(model)
 		self.states.save(cache)
 	end
-	local opts = { logits = nd > 0 and "all" or "last", flash_attn = self.flash_attn }
+	local opts = { logits = nd > 0 and "all" or "last", flash_attn = self.flash_attn, conv_hist = hist or nil }
 	local finish
 	if sp.drafter.hidden then
 		local name = "l_out-" .. (model.hp.n_layer - 1)
@@ -2899,6 +2925,12 @@ function E:verify(sp, cache, toks, ids, np, drafts, smp, lim)
 		redo = table.move(ids, 1, np + a, 1, {})
 		return { ready = ready, redo = redo }
 	elseif a < nd then
+		if hist then
+			if not model:rewind_conv(cache, np + a) then
+				error("speculation: the pass kept no conv windows", 0)
+			end
+			cache.rs_pos = keep
+		end
 		if model.rewind and model:rewind(cache, keep) ~= keep then
 			error("speculation: the ring lost the kept positions", 0)
 		end
@@ -2932,7 +2964,14 @@ function E:spec_end(sp, slot, toks, keep)
 	end
 	local ok, err = pcall(function()
 		local sc = self.states
-		if model.recurrent then
+		local h0 = cache.hist_n0
+		if model.recurrent and h0 and keep >= h0 and keep <= h0 + cache.hist_n and
+		    model:rewind_conv(cache, keep - h0) then
+			cache.rs_pos = keep
+			if model.rewind and model:rewind(cache, keep) ~= keep then
+				return
+			end
+		elseif model.recurrent then
 			if not (sc and sc.cache == cache and sc.n <= keep) then
 				return
 			end

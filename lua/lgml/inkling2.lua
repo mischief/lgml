@@ -354,6 +354,62 @@ function M.add_cache(self, c)
 			c.pconv[4 * (il - 1) + j] = t
 		end
 	end
+	if self.dflash then
+		require("lgml.dflash").add_cache(self.dflash, c)
+	end
+end
+
+--- The most tokens of a pass that keeps its conv windows.
+M.HIST_ROWS = 48
+
+-- The conv windows of cache c, one per conv state, made on first use:
+-- (1, C, K - 1 + HIST_ROWS) f32.
+local function add_hist(self, c)
+	if c.phist then
+		return
+	end
+	local K = self.hp.ink.conv
+	c.phist = {}
+	for i, t in ipairs(c.pconv) do
+		c.phist[i] = self.be:tensor("f32", { 1, t:shape()[2], K - 1 + M.HIST_ROWS })
+	end
+	c.rewind_graphs = {}
+end
+
+--- Set the conv states to the ones after row m of the last pass, which
+-- kept its conv windows. The KV cache and n_past stay as they are.
+-- @tparam Model self the model
+-- @tparam table c the cache
+-- @tparam integer m the rows of the pass to keep, from 0 to its length
+-- @treturn boolean false when the last pass kept no windows
+function M.rewind_conv(self, c, m)
+	if not c.hist_n0 or m < 0 or m > c.hist_n then
+		return false
+	end
+	local gs = c.rewind_graphs[m]
+	if not gs then
+		-- One graph per backend holds the copies of every state.
+		gs = {}
+		local by = {}
+		local f4 = lgml.row_size("f32", 1)
+		for i, h in ipairs(c.phist) do
+			local st = c.pconv[i]
+			local be = st:backend()
+			local e = by[be]
+			if not e then
+				e = { g = be:graph(), nodes = {} }
+				by[be] = e
+				gs[#gs + 1] = e
+			end
+			local hs, C, W = h:strides(), st:shape()[2], st:shape()[3]
+			e.nodes[#e.nodes + 1] = e.g:cpy(e.g:view(h, { 1, C, W }, { hs[1], hs[2] }, m * f4), st)
+		end
+		c.rewind_graphs[m] = gs
+	end
+	for _, e in ipairs(gs) do
+		e.g:compute(table.unpack(e.nodes))
+	end
+	return true
 end
 
 --- Bytes of the conv states of one sequence.
@@ -376,6 +432,12 @@ function M.leaves(self, inp, n)
 	inp.kpos = be:tensor("f32", { 1, inp.n_attn })
 	if inp.mask_swa then
 		inp.kpos_swa = be:tensor("f32", { 1, inp.n_swa_attn })
+	end
+	if inp.conv_hist then
+		add_hist(self, inp.cache)
+	end
+	if self.dflash and inp.cache and inp.cache.dflash then
+		require("lgml.dflash").leaves(self.dflash, inp, n)
 	end
 end
 
@@ -426,6 +488,13 @@ function M.pass(self, inp, cache)
 			ks[r + 1] = p
 		end
 		inp.kpos_swa:set(ks)
+	end
+	if inp.dpos then
+		require("lgml.dflash").pass(inp, cache)
+	end
+	if cache then
+		cache.hist_n0 = inp.conv_hist and n_past or nil
+		cache.hist_n = n
 	end
 end
 
@@ -493,8 +562,10 @@ end
 -- last K - 1 inputs live in state (1, C, K - 1); the graph writes them
 -- back. dyn (n, heads * K) adds input-dependent taps per head. Without dyn,
 -- w holds the residual and the scale (see `fold_conv`).
-local function convolve(g, I, x, w, dyn, state)
-	if not dyn then
+-- With hist, the window [state, x] also goes to hist, so that the state
+-- can go back to any row of the pass (see `M.rewind_conv`).
+local function convolve(g, I, x, w, dyn, state, hist)
+	if not dyn and not hist then
 		return g:short_conv(x, state, w)
 	end
 	local n, C = x:shape()[1], x:shape()[2]
@@ -502,8 +573,15 @@ local function convolve(g, I, x, w, dyn, state)
 	local f4 = lgml.row_size("f32", 1)
 	local xin = g:concat(state, g:transpose(x), 3)
 	local s = xin:strides()
+	if hist then
+		local hs = hist:strides()
+		g:expand(g:cpy(xin, g:view(hist, { 1, C, K - 1 + n }, { hs[1], hs[2] }, 0)))
+	end
 	g:expand(g:cpy(g:view(xin, { 1, C, K - 1 }, { s[1], s[2] }, n * f4), state))
 	local out = g:reshape(g:ssm_conv(xin, w), { n, C })
+	if not dyn then
+		return out
+	end
 	do
 		local nh = dyn:shape()[2] // K
 		local d3 = g:reshape(dyn, { n, nh, K })
@@ -646,6 +724,7 @@ local function layer(self, g, inp, il, L, cur, blocks, msgs)
 	local n, E, D, H, eps = inp.n, hp.n_embd, L.D, L.H, hp.eps
 	local kvw = L.Hkv * D
 	local st = inp.cache.pconv
+	local ht = inp.conv_hist and inp.cache.phist or {}
 	local s0 = 4 * (il - 1)
 	local inpSA = cur
 	local ins = { cur, cur, cur }
@@ -678,9 +757,9 @@ local function layer(self, g, inp, il, L, cur, blocks, msgs)
 	end
 	local q = mm(g, L, "wq", ins[1])
 	local k = convolve(g, I, mm(g, L, "wk", ins[2]), L.k_conv,
-	    not L.swa and mm(g, L, "k_conv_proj", ins[2]) or nil, st[s0 + 1])
+	    not L.swa and mm(g, L, "k_conv_proj", ins[2]) or nil, st[s0 + 1], ht[s0 + 1])
 	local v = convolve(g, I, mm(g, L, "wv", ins[3]), L.v_conv,
-	    not L.swa and mm(g, L, "v_conv_proj", ins[3]) or nil, st[s0 + 2])
+	    not L.swa and mm(g, L, "v_conv_proj", ins[3]) or nil, st[s0 + 2], ht[s0 + 2])
 	local r = mm(g, L, "rel", ins[1])
 	q = clip(g, g:reshape(q, { n, H, D }), L.q_clip, I.qk_clip)
 	k = g:scale(clip(g, g:reshape(k, { n, L.Hkv, D }), nil, I.qk_clip), I.qk_clip)
@@ -693,7 +772,7 @@ local function layer(self, g, inp, il, L, cur, blocks, msgs)
 	local sinks = mm(g, L, "sink_proj", ins[1])
 	local o = attention(self, g, inp, il, L, q, k, v, r, sinks)
 	o = g:mul(o, g:sigmoid(mm(g, L, "qkv_gate", ins[1])))
-	o = convolve(g, I, mm(g, L, "wo", o), L.post_conv, nil, st[s0 + 3])
+	o = convolve(g, I, mm(g, L, "wo", o), L.post_conv, nil, st[s0 + 3], ht[s0 + 3])
 	-- The first layer of a block starts a new residual stream.
 	if L.ip % I.block == 0 then
 		blocks[#blocks + 1] = inpSA
@@ -707,7 +786,7 @@ local function layer(self, g, inp, il, L, cur, blocks, msgs)
 		h = control(g, hp, L.ctrl[4], h, msgs[4])
 	end
 	h = norm(h, L.ffn_norm)
-	local ex = convolve(g, I, moe(g, hp, L, h), L.ffn_post_conv, nil, st[s0 + 4])
+	local ex = convolve(g, I, moe(g, hp, L, h), L.ffn_post_conv, nil, st[s0 + 4], ht[s0 + 4])
 	return g:add(ffn_inp, ex)
 end
 
@@ -773,6 +852,18 @@ function M.forward(self, g, inp)
 			return cur, taps
 		end
 	end
+	local function head(c, b)
+		local h = mix(g, hp, inp.mix_cache, b, c, g:reshape(self.output_res_query, { 1, E }))[1]
+		return g:mul(g:rms_norm(h, hp.eps), self.output_norm)
+	end
+	-- A DSpark draft takes features of every row: the head runs on all
+	-- rows first, and the selection below takes rows of its output.
+	local h_all
+	if self.dflash and inp.cache.dflash and not inp.pool then
+		h_all = head(cur, blocks)
+		require("lgml.dflash").inject(self.dflash, g, inp, taps, h_all)
+		cur, blocks = h_all, {}
+	end
 	if inp.logits == "rows" then
 		cur = g:get_rows(cur, inp.logit_rows)
 		for i, b in ipairs(blocks) do
@@ -788,8 +879,7 @@ function M.forward(self, g, inp)
 			blocks[i] = last(b)
 		end
 	end
-	local h = mix(g, hp, inp.mix_cache, blocks, cur, g:reshape(self.output_res_query, { 1, E }))[1]
-	h = g:mul(g:rms_norm(h, hp.eps), self.output_norm)
+	local h = h_all and cur or head(cur, blocks)
 	taps.result_norm = h
 	if inp.pool then
 		return h, taps

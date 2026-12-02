@@ -624,6 +624,12 @@ guesses gives k + 1 tokens.
   from an MTP gguf: the model setting `spec_mtp` (`--spec-mtp`). With
   the head, every pass also runs the MTP layer, so that its cache
   follows the prompt and the reply.
+- An Inkling 2 model drafts with a DSpark draft gguf: the model setting
+  `spec_dspark` (`--spec-dspark`). Each pass writes features of its
+  tokens into the draft cache. A draft step guesses up to 7 tokens in
+  one pass of the three draft layers. After a rejected guess, the conv
+  states go back to the last kept token from the windows that the
+  verify pass kept, so no token runs twice.
 - The engine drafts only when it pays. It measures the time of passes
   of each size, and for each request, the part of the guesses that
   stays. It drafts the length (1, 2, 4, 8 or 16 tokens) that gives the
