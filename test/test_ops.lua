@@ -373,5 +373,128 @@ do
 	near(run(function(g) return g:hc_mean(x, r) end), want, "hc_mean", 1e-5)
 end
 
+-- The fused Inkling 2 ops against their op chains.
+local function vals(k, s, a)
+	local v = {}
+	for i = 1, k do
+		v[i] = (a or 1) * math.sin(i * s)
+	end
+	return v
+end
+
+do
+	local T, J, E, Q = 3, 4, 40, 2
+	local b <close> = f32({ T, J, E }, vals(T * J * E, 0.37))
+	local c <close> = f32({ T, E }, vals(T * E, 0.71, 3))
+	local q <close> = f32({ Q, E }, vals(Q * E, 1.3, 2))
+	local want = {}
+	for r = 1, Q do
+		local got = run(function(g)
+			local st = g:concat(b, g:rms_norm(g:reshape(c, { T, 1, E }), 1e-6), 2)
+			local qr = g:view(q, { 1, 1, E }, { 4 * E, 4 * E }, (r - 1) * 4 * E)
+			local w = g:reshape(g:sum_rows(g:mul(st, qr)), { T, J + 1 })
+			w = g:reshape(g:soft_max(w, nil, 1 / math.sqrt(E)), { T, J + 1, 1 })
+			local p = g:mul(st, w)
+			local ps = p:strides()
+			local o = g:view(p, { T, E }, { ps[1] })
+			for j = 1, J do
+				o = g:add(o, g:view(p, { T, E }, { ps[1] }, j * ps[2]))
+			end
+			return o
+		end)
+		table.move(got, 1, #got, #want + 1, want)
+	end
+	near(run(function(g) return g:depth_mix(b, c, q, 1e-6) end), want, "depth_mix", 1e-5)
+	ok(not pcall(function()
+		local g <close> = be:graph()
+		g:depth_mix(b, c, f32({ Q, E + 1 }, vals(Q * (E + 1), 0.1)))
+	end), "depth_mix rejects queries of another width")
+end
+
+do
+	local n, K, F, beta, lb = 2, 3, 20, 2.5, 7
+	local x <close> = f32({ n, K, 2 * F }, vals(n * K * 2 * F, 0.37, 12))
+	local want = run(function(g)
+		local st = x:strides()
+		local gate = g:cont(g:view(x, { n, K, F }, { st[1], st[2] }))
+		local up = g:cont(g:view(x, { n, K, F }, { st[1], st[2] }, 4 * F))
+		local a = g:mul(g:scale(g:tanh(g:scale(gate, 1 / beta)), beta), g:sigmoid(gate))
+		return g:mul(a, g:scale(g:tanh(g:scale(up, 1 / lb)), lb))
+	end)
+	near(run(function(g) return g:situ(x, beta, lb) end), want, "situ", 1e-5)
+
+	local E = 24
+	local a <close> = f32({ n, E }, vals(n * E, 0.37, 30))
+	local f <close> = f32({ n, E }, vals(n * E, 0.53, 2))
+	local c <close> = f32({ n, E }, vals(n * E, 0.71))
+	local m <close> = f32({ n, E }, vals(n * E, 1.3))
+	want = run(function(g)
+		return g:add(g:sub(c, g:mul(g:tanh(f), c)), g:mul(g:tanh(a), m))
+	end)
+	near(run(function(g) return g:loop_gate(a, f, c, m) end), want, "loop_gate", 1e-5)
+end
+
+do
+	-- Two passes of short_conv against ssm_conv on the joined input.
+	local C, K, T1, T2 = 6, 4, 3, 2
+	local w <close> = f32({ C, K }, vals(C * K, 0.37))
+	local x1 <close> = f32({ T1, C }, vals(T1 * C, 0.71))
+	local x2 <close> = f32({ T2, C }, vals(T2 * C, 1.3))
+	local st <close> = f32({ 1, C, K - 1 }, vals(C * (K - 1), 0.11))
+	local s0 = st:get()
+	local all <close> = f32({ T1 + T2, C }, (function()
+		local v = x1:get()
+		table.move(x2:get(), 1, T2 * C, #v + 1, v)
+		return v
+	end)())
+	local s0t <close> = f32({ 1, C, K - 1 }, s0)
+	local want = run(function(g)
+		return g:reshape(g:ssm_conv(g:concat(s0t, g:transpose(all), 3), w), { T1 + T2, C })
+	end)
+	local got = run(function(g) return g:short_conv(x1, st, w) end)
+	if got then
+		table.move(run(function(g) return g:short_conv(x2, st, w) end), 1, T2 * C, #got + 1, got)
+	end
+	near(got, want, "short_conv over two passes", 1e-5)
+	-- The state holds the last K - 1 inputs, channel by channel.
+	local sv, xv, good = st:get(), x2:get(), true
+	for c = 0, C - 1 do
+		local hist = { x1:get()[(T1 - 1) * C + c + 1], xv[c + 1], xv[C + c + 1] }
+		for k = 1, K - 1 do
+			good = good and math.abs(sv[c * (K - 1) + k] - hist[k]) < 1e-6
+		end
+	end
+	ok(good, "short_conv writes the last inputs to the state")
+end
+
+do
+	-- rel_mask against a gather by distance.
+	local M, H, R, S = 2, 3, 5, 6
+	local tab <close> = f32({ M, H, R }, vals(M * H * R, 0.37))
+	local qpos <close> = f32({ M }, { 3, 4 })
+	local kpos <close> = f32({ S }, { 0, 1, 2, 3, 4, 9 })
+	local sinks <close> = f32({ M, H }, vals(M * H, 0.71))
+	local mk <close> = be:tensor("f16", { M, S })
+	mk:set({ 0, 0, 0, 0, -1 / 0, -1 / 0, 0, 0, 0, 0, 0, -1 / 0 })
+	local mv = mk:get()
+	local tv, sv, want = tab:get(), sinks:get(), {}
+	for h = 0, H - 1 do
+		for i = 0, M - 1 do
+			for j = 0, S - 1 do
+				local d = math.max(0, math.min(R - 1, ({ 3, 4 })[i + 1] - kpos:get()[j + 1]))
+				local v = mv[i * S + j + 1] + tv[(i * H + h) * R + d + 1] - sv[i * H + h + 1]
+				want[#want + 1] = v
+			end
+		end
+	end
+	local got = run(function(g) return g:rel_mask(tab, qpos, kpos, mk, sinks) end)
+	for i, v in ipairs(want) do
+		if v == -1 / 0 and got and got[i] == -1 / 0 then
+			got[i], want[i] = 0, 0
+		end
+	end
+	near(got, want, "rel_mask", 2e-3)
+end
+
 print("1.." .. n)
 os.exit(failed and 1 or 0)

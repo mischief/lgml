@@ -1,0 +1,55 @@
+#version 450
+// short_conv: d[t][c] = sum over k of w[c][k] * win[t + k][c], where win is
+// the K - 1 inputs in state, then x. One invocation per channel c, over
+// all rows t. It writes the last K - 1 inputs back to state.
+
+#define MAXK 8
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) buffer S { float st[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 3) writeonly buffer D { float d[]; };
+
+layout(push_constant) uniform P {
+	uint C;
+	uint T;
+	uint K;
+	uint off_x;
+	uint off_s;
+	uint off_w;
+	uint off_d;
+} p;
+
+void main()
+{
+	const uint c = gl_GlobalInvocationID.x;
+	if (c >= p.C) {
+		return;
+	}
+	const uint K = p.K;
+	const uint sb = p.off_s / 4 + c * (K - 1);
+	const uint wb = p.off_w / 4 + c * K;
+	float win[MAXK], ww[MAXK];
+	for (uint k = 0; k < K; k++) {
+		ww[k] = w[wb + k];
+	}
+	for (uint k = 0; k + 1 < K; k++) {
+		win[k] = st[sb + k];
+	}
+	for (uint t = 0; t < p.T; t++) {
+		win[K - 1] = x[p.off_x / 4 + t * p.C + c];
+		float y = 0.0;
+		for (uint k = 0; k < K; k++) {
+			y += ww[k] * win[k];
+		}
+		d[p.off_d / 4 + t * p.C + c] = y;
+		for (uint k = 0; k + 1 < K; k++) {
+			win[k] = win[k + 1];
+		}
+	}
+	for (uint k = 0; k + 1 < K; k++) {
+		st[sb + k] = win[k];
+	}
+}

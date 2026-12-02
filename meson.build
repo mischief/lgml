@@ -95,7 +95,7 @@ glslc = find_program('glslc', required : false)
 spv_srcs = []
 spv_args = []
 if glslc.found()
-  foreach s : ['hc_add', 'hc_mean', 'rel_mask']
+  foreach s : ['hc_add', 'hc_mean', 'rel_mask', 'depth_mix', 'situ', 'loop_gate', 'short_conv']
     spv_srcs += custom_target(s + '.spv.h',
       input : 'src/shaders' / s + '.comp',
       output : s + '.spv.h',

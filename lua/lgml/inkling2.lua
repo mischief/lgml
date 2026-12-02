@@ -92,14 +92,35 @@ function M.config(hp, k)
 	hp.ink = I
 end
 
--- Rows of a (R, C) f32 leaf with one zero row after them, as a new leaf.
-local function pad_row(be, t)
+-- Rows of a (R, C) f32 leaf times s, with one zero row after them, as a
+-- new leaf.
+local function pad_row(be, t, s)
 	local sh = t:shape()
 	local v = t:get()
+	for i = 1, #v do
+		v[i] = v[i] * s
+	end
 	for i = #v + 1, #v + sh[2] do
 		v[i] = 0
 	end
 	return be:tensor("f32", { sh[1] + 1, sh[2] }, v)
+end
+
+-- The conv weight t (C, K) with the residual and the scale of a conv
+-- without dynamic taps: s (w + 1 at the last tap), s = 1 / sqrt(K + 1).
+-- The last tap multiplies the current input.
+local function fold_conv(be, t)
+	local sh = t:shape()
+	local C, K = sh[1], sh[2]
+	local s = 1 / math.sqrt(K + 1)
+	local v = t:get()
+	for c = 0, C - 1 do
+		for k = 1, K do
+			v[c * K + k] = v[c * K + k] * s
+		end
+		v[c * K + K] = v[c * K + K] + s
+	end
+	return be:tensor("f32", sh, v)
 end
 
 -- Load physical layer i (from 0).
@@ -119,7 +140,7 @@ local function load_phys(be, w, hp, i)
 		wq = get("attn_q.weight"), wk = get("attn_k.weight"), wv = get("attn_v.weight"),
 		wo = get("attn_output.weight"), qkv_gate = get("attn_gate.weight"),
 		q_clip = get("attn_q_clip.weight"), sink_proj = get("attn_sink_proj.weight"),
-		rel = get("attn_rel.weight"), rel_bias = pad_row(be, get("attn_rel_bias.weight")),
+		rel = get("attn_rel.weight"), rel_bias = pad_row(be, get("attn_rel_bias.weight"), I.rel_clip),
 		rel_clip = get("attn_rel_clip.weight"),
 		k_conv = get("attn_k_conv.weight"), v_conv = get("attn_v_conv.weight"),
 		post_conv = get("attn_post_conv.weight"), ffn_post_conv = get("ffn_post_conv.weight"),
@@ -141,6 +162,12 @@ local function load_phys(be, w, hp, i)
 	end
 	if i > 0 then
 		assert(P.attn_res_query, p .. "attn_res_query.weight")
+	end
+	P.post_conv = fold_conv(be, P.post_conv)
+	P.ffn_post_conv = fold_conv(be, P.ffn_post_conv)
+	if not P.k_conv_proj then
+		P.k_conv = fold_conv(be, P.k_conv)
+		P.v_conv = fold_conv(be, P.v_conv)
 	end
 	if I.passes > 1 and i >= I.cs and i < I.ce then
 		P.ctrl = {}
@@ -374,13 +401,14 @@ function M.pass(self, inp, cache)
 	end
 end
 
--- Divide each row of x (..., D) by max(1, |row| / thr), after the scale s.
+-- Divide each row of x (..., D) by max(|row|, thr), after the scale s.
+-- Times thr, that clips each row to the norm thr; the callers fold thr
+-- into a later product.
 local function clip(g, x, s, thr)
 	if s then
 		x = g:mul(x, s)
 	end
-	local norm = g:sqrt(g:sum_rows(g:sqr(x)))
-	return g:div(x, g:clamp(g:scale(norm, 1 / thr), 1, math.huge))
+	return g:l2_norm(x, thr)
 end
 
 -- Attention over the depth: the rms-normed blocks and cur, mixed by each
@@ -388,44 +416,38 @@ end
 -- cache holds the normed blocks of this graph, by block list.
 local function mix(g, hp, cache, blocks, cur, q)
 	local n, E = cur:shape()[1], hp.n_embd
-	local states = g:rms_norm(g:reshape(cur, { n, 1, E }), 1e-6)
-	if #blocks > 0 then
-		-- Nodes print their shape, not their identity: number them.
-		local ids, key = cache.ids, {}
-		for i, b in ipairs(blocks) do
-			if not ids[b] then
-				cache.n = cache.n + 1
-				ids[b] = cache.n
-			end
-			key[i] = ids[b]
-		end
-		key = table.concat(key, ",")
-		local normed = cache[key]
-		if not normed then
-			normed = g:reshape(blocks[1], { n, 1, E })
-			for i = 2, #blocks do
-				normed = g:concat(normed, g:reshape(blocks[i], { n, 1, E }), 2)
-			end
-			normed = g:rms_norm(normed, 1e-6)
-			cache[key] = normed
-		end
-		states = g:concat(normed, states, 2)
-	end
-	local J = #blocks + 1
 	local Q = #q:shape() == 1 and 1 or q:shape()[1]
-	local f4, st = lgml.row_size("f32", E), states:strides()
 	local out = {}
-	for r = 1, Q do
-		local qr = g:view(q, { 1, 1, E }, { f4, f4 }, (r - 1) * f4)
-		local w = g:sum_rows(g:mul(states, qr))
-		w = g:reshape(g:soft_max(g:reshape(w, { n, J }), nil, 1 / math.sqrt(E)), { n, J, 1 })
-		local prod = g:mul(states, w)
-		local ps = prod:strides()
-		local o = g:view(prod, { n, E }, { ps[1] })
-		for j = 1, J - 1 do
-			o = g:add(o, g:view(prod, { n, E }, { ps[1] }, j * ps[2]))
+	if #blocks == 0 then
+		local s = g:rms_norm(cur, 1e-6)
+		for r = 1, Q do
+			out[r] = s
 		end
-		out[r] = J == 1 and g:cont(o) or o
+		return out
+	end
+	-- Nodes print their shape, not their identity: number them.
+	local ids, key = cache.ids, {}
+	for i, b in ipairs(blocks) do
+		if not ids[b] then
+			cache.n = cache.n + 1
+			ids[b] = cache.n
+		end
+		key[i] = ids[b]
+	end
+	key = table.concat(key, ",")
+	local normed = cache[key]
+	if not normed then
+		normed = g:reshape(blocks[1], { n, 1, E })
+		for i = 2, #blocks do
+			normed = g:concat(normed, g:reshape(blocks[i], { n, 1, E }), 2)
+		end
+		normed = g:rms_norm(normed, 1e-6)
+		cache[key] = normed
+	end
+	local d = g:depth_mix(normed, cur, g:reshape(q, { Q, E }), 1e-6)
+	local st = d:strides()
+	for r = 1, Q do
+		out[r] = g:view(d, { n, E }, { st[2] }, (r - 1) * st[1])
 	end
 	return out
 end
@@ -436,15 +458,17 @@ local function control(g, hp, C, cur, msg)
 	local h = g:concat(g:reshape(cur, { n, 1, E }), g:reshape(msg, { n, 1, E }), 2)
 	h = g:reshape(g:rms_norm(h, 1e-6), { n, 2 * E })
 	h = g:mul_mat(C.down, h)
-	local gain = g:tanh(g:mul_mat(C.gain, h))
-	local forget = g:tanh(g:mul_mat(C.forget, h))
-	return g:add(g:sub(cur, g:mul(forget, cur)), g:mul(gain, msg))
+	return g:loop_gate(g:mul_mat(C.gain, h), g:mul_mat(C.forget, h), cur, msg)
 end
 
 -- Causal short conv of x (n, C) with weight w (C, K) and a residual. The
 -- last K - 1 inputs live in state (1, C, K - 1); the graph writes them
--- back. dyn (n, heads * K) adds input-dependent taps per head.
+-- back. dyn (n, heads * K) adds input-dependent taps per head. Without dyn,
+-- w holds the residual and the scale (see `fold_conv`).
 local function convolve(g, I, x, w, dyn, state)
+	if not dyn then
+		return g:short_conv(x, state, w)
+	end
 	local n, C = x:shape()[1], x:shape()[2]
 	local K = I.conv
 	local f4 = lgml.row_size("f32", 1)
@@ -452,7 +476,7 @@ local function convolve(g, I, x, w, dyn, state)
 	local s = xin:strides()
 	g:expand(g:cpy(g:view(xin, { 1, C, K - 1 }, { s[1], s[2] }, n * f4), state))
 	local out = g:reshape(g:ssm_conv(xin, w), { n, C })
-	if dyn then
+	do
 		local nh = dyn:shape()[2] // K
 		local d3 = g:reshape(dyn, { n, nh, K })
 		local ds = d3:strides()
@@ -463,7 +487,7 @@ local function convolve(g, I, x, w, dyn, state)
 			out = g:add(out, g:reshape(g:mul(win, tap), { n, C }))
 		end
 	end
-	return g:scale(g:add(x, out), 1 / math.sqrt((dyn and 2 or 1) * K + 1))
+	return g:scale(g:add(x, out), 1 / math.sqrt(2 * K + 1))
 end
 
 --- The most bytes of the per-head mask of one slice of queries. Global
@@ -498,13 +522,15 @@ local function attention(self, g, inp, il, L, q, k, v, r, sinks)
 	local vw = g:set_rows(src.v[il], g:reshape(v, { n, w }), rows)
 	local span = L.swa and inp.n_swa_attn or inp.n_attn
 	k, v = kv.views(g, c, kw, vw, span, L.Hkv, D, not L.swa and inp.lo or 0)
-	-- Bias table per query and head: r . rel_bias, less the sink logit.
+	-- Bias table per query and head: r . rel_bias. The mask takes off the
+	-- sink logit.
 	local tab = g:mul_mat(L.rel_bias, r)
-	tab = g:sub(tab, g:reshape(sinks, { n, H, 1 }))
+	sinks = g:reshape(sinks, { n, H })
 	local mask = L.swa and inp.mask_swa or inp.mask
 	local kpos = L.swa and inp.kpos_swa or inp.kpos
 	local extent = L.swa and self.hp.n_swa or self.hp.ink.extent
-	local scale = 1 / math.sqrt(D)
+	-- q has the norm 1 here; the clip norm goes in the scale.
+	local scale = self.hp.ink.qk_clip / math.sqrt(D)
 	local flash = inp.flash_attn
 	q = g:permute(q, { 2, 1, 3 })
 	k = g:permute(k, { 2, 1, 3 })
@@ -520,9 +546,11 @@ local function attention(self, g, inp, il, L, q, k, v, r, sinks)
 		local mr = rows_of(g, mask, off, m)
 		local qp = rows_of(g, inp.qpos, off, m)
 		local tr = rows_of(g, tab, off, m)
+		local sr = rows_of(g, sinks, off, m)
 		if flash then
-			return g:rel_mask(tr, qp, kpos, mr)
+			return g:rel_mask(tr, qp, kpos, mr, sr)
 		end
+		tr = g:sub(tr, g:reshape(sr, { m, H, 1 }))
 		local idx = g:cast(g:clamp(g:sub(g:tile(qp, mr), kpos), 0, extent), "i32")
 		local bias = g:get_rows(g:cont(g:permute(tr, { 1, 3, 2 })), idx)
 		return g:add(g:cont(g:permute(bias, { 3, 1, 2 })), mr)
@@ -568,21 +596,20 @@ local function moe(g, hp, L, h)
 	end
 	local x3 = g:reshape(h, { n, 1, E })
 	local gu = mm_id(g, L, "gate_up_exps", x3, sel, scaler(L.gate_up_scale))
-	local F = gu:shape()[3] // 2
-	local st = gu:strides()
-	local gate = g:cont(g:view(gu, { n, K, F }, { st[1], st[2] }))
-	local up = g:cont(g:view(gu, { n, K, F }, { st[1], st[2] }, lgml.row_size("f32", F)))
-	local b, lb = I.situ_beta, I.situ_lb
-	local act = g:mul(g:scale(g:tanh(g:scale(gate, 1 / b)), b), g:sigmoid(gate))
-	act = g:mul(act, g:scale(g:tanh(g:scale(up, 1 / lb)), lb))
-	local ex = mm_id(g, L, "down_exps", act, sel, scaler(L.down_scale))
-	ex = g:mul(ex, wts)
-	local exs = ex:strides()
-	local out = g:view(ex, { n, E }, { exs[1] })
-	for j = 1, K - 1 do
-		out = g:add(out, g:view(ex, { n, E }, { exs[1] }, j * exs[2]))
+	local act = g:situ(gu, I.situ_beta, I.situ_lb)
+	local ex = g:mul(mm_id(g, L, "down_exps", act, sel, scaler(L.down_scale)), wts)
+	-- The views go into the graph first, so the adds are adjacent nodes:
+	-- ggml-vulkan fuses them into one multi-add dispatch.
+	local exs, views = ex:strides(), {}
+	for j = 0, K - 1 do
+		views[j] = g:view(ex, { n, E }, { exs[1] }, j * exs[2])
+		g:expand(views[j])
 	end
-	return out
+	local out = views[0]
+	for j = 1, K - 1 do
+		out = g:add(out, views[j])
+	end
+	return K == 1 and g:cont(out) or out
 end
 
 -- One layer visit. msgs holds the four messages of a looped pass, or nil.
@@ -628,7 +655,7 @@ local function layer(self, g, inp, il, L, cur, blocks, msgs)
 	    not L.swa and mm(g, L, "v_conv_proj", ins[3]) or nil, st[s0 + 2])
 	local r = mm(g, L, "rel", ins[1])
 	q = clip(g, g:reshape(q, { n, H, D }), L.q_clip, I.qk_clip)
-	k = clip(g, g:reshape(k, { n, L.Hkv, D }), nil, I.qk_clip)
+	k = g:scale(clip(g, g:reshape(k, { n, L.Hkv, D }), nil, I.qk_clip), I.qk_clip)
 	v = g:rms_norm(g:reshape(v, { n, L.Hkv, D }), eps)
 	r = clip(g, g:reshape(r, { n, H, I.rel }), L.rel_clip, I.rel_clip)
 	if not L.swa then

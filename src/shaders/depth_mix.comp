@@ -1,0 +1,113 @@
+#version 450
+// depth_mix: row (r, t) of d (Q, T, E) is the sum of the states of row t,
+// weighted by the softmax of their dot products with q[r] over sqrt(E).
+// The states are blocks[t] (J - 1, E) and rms_norm(cur[t]). One workgroup
+// per row of d: x is r * T + t.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#define BLOCK 256
+#define MAXJ 32
+// The most subgroups of a workgroup: subgroups have at least 8 lanes.
+#define MAXSG (BLOCK / 8)
+
+layout(local_size_x = BLOCK, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer B { float b[]; };
+layout(binding = 1) readonly buffer C { float c[]; };
+layout(binding = 2) readonly buffer Qs { float q[]; };
+layout(binding = 3) writeonly buffer D { float d[]; };
+
+layout(push_constant) uniform P {
+	uint E;
+	uint T;
+	uint J;
+	float eps;
+	uint off_b;
+	uint off_c;
+	uint off_q;
+	uint off_d;
+} p;
+
+shared float red[MAXJ + 1][MAXSG];
+shared float w[MAXJ];
+
+void main()
+{
+	const uint row = gl_WorkGroupID.x;
+	const uint tid = gl_LocalInvocationID.x;
+	const uint r = row / p.T, t = row % p.T;
+	const uint cb = p.off_c / 4 + t * p.E;
+	const uint qb = p.off_q / 4 + r * p.E;
+	const uint bb = p.off_b / 4 + t * (p.J - 1) * p.E;
+	const uint J = p.J;
+
+	// Partial sums: red[j] the dot of state j with q, red[MAXJ] the
+	// square sum of cur. Cur gets its rms scale after the sum.
+	float acc[MAXJ + 1];
+	for (uint j = 0; j <= MAXJ; j++) {
+		acc[j] = 0.0;
+	}
+	for (uint e = tid; e < p.E; e += BLOCK) {
+		const float qe = q[qb + e];
+		const float ce = c[cb + e];
+		for (uint j = 0; j + 1 < J; j++) {
+			acc[j] += b[bb + j * p.E + e] * qe;
+		}
+		acc[J - 1] += ce * qe;
+		acc[MAXJ] += ce * ce;
+	}
+	// Sum each partial over the subgroup, then over the subgroups.
+	const uint sg = gl_SubgroupID;
+	for (uint j = 0; j < J; j++) {
+		const float v = subgroupAdd(acc[j]);
+		if (subgroupElect()) {
+			red[j][sg] = v;
+		}
+	}
+	const float v = subgroupAdd(acc[MAXJ]);
+	if (subgroupElect()) {
+		red[MAXJ][sg] = v;
+	}
+	barrier();
+	if (tid <= MAXJ && (tid < J || tid == MAXJ)) {
+		float sum = 0.0;
+		for (uint i = 0; i < gl_NumSubgroups; i++) {
+			sum += red[tid][i];
+		}
+		red[tid][0] = sum;
+	}
+	barrier();
+	const float rs = inversesqrt(red[MAXJ][0] / float(p.E) + p.eps);
+	if (tid == 0) {
+		const float sc = inversesqrt(float(p.E));
+		float mx = -1.0 / 0.0;
+		for (uint j = 0; j < J; j++) {
+			float v = red[j][0] * sc;
+			if (j == J - 1) {
+				v *= rs;
+			}
+			w[j] = v;
+			mx = max(mx, v);
+		}
+		float sum = 0.0;
+		for (uint j = 0; j < J; j++) {
+			w[j] = exp(w[j] - mx);
+			sum += w[j];
+		}
+		for (uint j = 0; j < J; j++) {
+			w[j] /= sum;
+		}
+	}
+	barrier();
+	const uint db = p.off_d / 4 + row * p.E;
+	const float wc = w[J - 1] * rs;
+	for (uint e = tid; e < p.E; e += BLOCK) {
+		float s = wc * c[cb + e];
+		for (uint j = 0; j + 1 < J; j++) {
+			s += w[j] * b[bb + j * p.E + e];
+		}
+		d[db + e] = s;
+	}
+}

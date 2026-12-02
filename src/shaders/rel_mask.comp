@@ -1,5 +1,6 @@
 #version 450
-// rel_mask: d[h][i][j] = mask[i][j] + tab[i][h][clamp(qpos[i] - kpos[j], 0, R - 1)].
+// rel_mask: d[h][i][j] = mask[i][j] + tab[i][h][clamp(qpos[i] - kpos[j], 0, R - 1)]
+// - sinks[i][h].
 // One invocation per element: x is j, y is the row h * M + i.
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -10,7 +11,8 @@ layout(binding = 0) readonly buffer Tab { float tab[]; };
 layout(binding = 1) readonly buffer Q { float qpos[]; };
 layout(binding = 2) readonly buffer K { float kpos[]; };
 layout(binding = 3) readonly buffer Mask { float16_t mask[]; };
-layout(binding = 4) writeonly buffer D { float16_t d[]; };
+layout(binding = 4) readonly buffer Sk { float sinks[]; };
+layout(binding = 5) writeonly buffer D { float16_t d[]; };
 
 layout(push_constant) uniform P {
 	uint S;
@@ -21,6 +23,7 @@ layout(push_constant) uniform P {
 	uint off_q;
 	uint off_k;
 	uint off_mask;
+	uint off_sk;
 	uint off_d;
 } p;
 
@@ -34,6 +37,6 @@ void main()
 	const uint h = row / p.M;
 	const uint i = row % p.M;
 	const float dist = clamp(qpos[p.off_q / 4 + i] - kpos[p.off_k / 4 + j], 0.0, float(p.R - 1));
-	const float b = tab[p.off_tab / 4 + (i * p.H + h) * p.R + uint(dist)];
+	const float b = tab[p.off_tab / 4 + (i * p.H + h) * p.R + uint(dist)] - sinks[p.off_sk / 4 + i * p.H + h];
 	d[p.off_d / 2 + row * p.S + j] = float16_t(float(mask[p.off_mask / 2 + i * p.S + j]) + b);
 }

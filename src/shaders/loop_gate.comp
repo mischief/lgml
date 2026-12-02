@@ -1,0 +1,35 @@
+#version 450
+// loop_gate: d = cur - tanh(f) cur + tanh(a) msg. One invocation per element.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer F { float f[]; };
+layout(binding = 2) readonly buffer C { float c[]; };
+layout(binding = 3) readonly buffer M { float m[]; };
+layout(binding = 4) writeonly buffer D { float d[]; };
+
+layout(push_constant) uniform P {
+	uint n;
+	uint off_a;
+	uint off_f;
+	uint off_c;
+	uint off_m;
+	uint off_d;
+} p;
+
+// tanh that saturates for large |v| instead of exp overflow.
+float tanh_sat(float v)
+{
+	return 1.0 - 2.0 / (exp(2.0 * v) + 1.0);
+}
+
+void main()
+{
+	const uint i = gl_GlobalInvocationID.x;
+	if (i >= p.n) {
+		return;
+	}
+	const float cur = c[p.off_c / 4 + i];
+	d[p.off_d / 4 + i] = cur - tanh_sat(f[p.off_f / 4 + i]) * cur + tanh_sat(a[p.off_a / 4 + i]) * m[p.off_m / 4 + i];
+}

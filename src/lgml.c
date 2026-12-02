@@ -1641,6 +1641,14 @@ static int graph_rms_norm(lua_State *L) { return normop(L, ggml_rms_norm); }
  */
 static int graph_norm(lua_State *L) { return normop(L, ggml_norm); }
 
+/*** Divide each row by its L2 norm, or by eps when the norm is smaller.
+ * @tparam tensor a input
+ * @tparam[opt=1e-6] number eps the least divisor
+ * @treturn tensor node with the shape of a
+ * @function graph:l2_norm
+ */
+static int graph_l2_norm(lua_State *L) { return normop(L, ggml_l2_norm); }
+
 /*** Swap the two innermost dimensions.
  * The result is a view with at least rank 2. Use `graph:cont` for a
  * contiguous copy.
@@ -3878,6 +3886,7 @@ static const luaL_Reg graph_methods[] = {
 	{ "conv1d", graph_conv1d },
 	{ "rms_norm", graph_rms_norm },
 	{ "norm", graph_norm },
+	{ "l2_norm", graph_l2_norm },
 	{ "transpose", graph_transpose },
 	{ "cont", graph_cont },
 	{ "cast", graph_cast },
