@@ -78,6 +78,7 @@ local family = {
 	["llada-moe-v2"] = { qk_norm = true, rope_ctx = true },
 	-- Inkling 2: looped layers and attention residuals; see `lgml.inkling2`.
 	inkling2 = { ink = true },
+	inkling2_loop = { ink = true },
 }
 
 -- Check that text tokens can use neox rope. Their t, h and w positions
@@ -98,7 +99,7 @@ end
 --- Tell if the transformer handles a gguf architecture.
 -- @tparam string arch the `general.architecture` value
 -- @treturn boolean true for llama, granite, qwen3, qwen3moe, qwen3next,
--- qwen35, qwen35moe, clef, qwen4exp, gemma4 and inkling2
+-- qwen35, qwen35moe, clef, qwen4exp, gemma4, inkling2 and inkling2_loop
 function M.supports(arch)
 	return family[arch] ~= nil
 end

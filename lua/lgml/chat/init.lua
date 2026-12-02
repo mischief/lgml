@@ -51,7 +51,7 @@ function M.detect(meta)
 	if has(tpl, "<role>HUMAN</role>") or (tpl == "" and arch == "llada-moe-v2") then
 		return "llada"
 	end
-	if has(tpl, "<|message_model|>") or (tpl == "" and arch == "inkling2") then
+	if has(tpl, "<|message_model|>") or (tpl == "" and (arch == "inkling2" or arch == "inkling2_loop")) then
 		return "inkling2"
 	end
 	return nil, string.format("chat: no template for architecture %q", tostring(arch))

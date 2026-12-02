@@ -1,7 +1,9 @@
---- The Inkling 2 text model (gguf arch inkling2).
+--- The Inkling 2 text model (gguf arch inkling2 or inkling2_loop).
 -- Layers [core_start, core_end) run num_loops times with shared weights.
 -- The gguf holds 24 physical blocks, and the config lists one layer per
--- visit; each visit has its own KV cache and convolution state. There is
+-- visit; each visit has its own KV cache and convolution state. The
+-- inkling2 arch counts visits in block_count; inkling2_loop, the llama.cpp
+-- layout, counts physical blocks and has its own loop tensor names. There is
 -- no rope: a learned bias by distance carries the positions. Block
 -- attention residuals mix the earlier block outputs into each layer input.
 -- `lgml.transformer` calls this module for the arch.
@@ -11,7 +13,11 @@ local lgml = require("lgml")
 local M = {}
 
 -- Message controllers of a looped layer, in llama.cpp order: q, k, v, ffn.
-local CTRL = { "attn", "k", "v", "mlp" }
+-- The tensor name of controller c and part p is fmt:format(name[c], p).
+local CTRL = {
+	inkling2 = { fmt = "loop_%s_%s.weight", "attn", "k", "v", "mlp" },
+	inkling2_loop = { fmt = "loop_%s_ctrl_%s.weight", "q", "k", "v", "ffn" },
+}
 
 local function T()
 	return package.loaded["lgml.transformer"]
@@ -47,8 +53,11 @@ function M.config(hp, k)
 	hp.n_head = arr(heads, 1)
 	hp.n_head_kv = arr(kvh, 1)
 	hp.head_dim = k("attention.key_length")
+	local looped = a == "inkling2_loop"
 	local I = {
-		cs = k("loop.core_start", 0), ce = k("loop.core_end", 0), passes = k("num_loops", 1),
+		cs = k(looped and "loop.start" or "loop.core_start", 0),
+		ce = k(looped and "loop.end" or "loop.core_end", 0),
+		passes = k(looped and "loop.count" or "num_loops", 1),
 		rank = k("loop.gate_rank", 0),
 		rel = k("attention.relative_length"), extent = k("attention.relative_extent"),
 		rel_clip = k("attention.relative_clip"), qk_clip = k("attention.qk_clip"),
@@ -60,7 +69,23 @@ function M.config(hp, k)
 	if I.passes < 2 then
 		I.cs, I.ce, I.passes = 0, 0, 1
 	end
-	I.phys = hp.n_layer - (I.passes - 1) * (I.ce - I.cs)
+	-- Per-layer arrays have one entry per visit in inkling2 and one per
+	-- physical block in inkling2_loop.
+	local per = function(i)
+		return i
+	end
+	if looped then
+		I.phys = hp.n_layer
+		hp.n_layer = I.phys + (I.passes - 1) * (I.ce - I.cs)
+		for i = I.phys + 1, hp.n_layer do
+			hp.layers[i] = { recr = false, base = hp.layers[1].base }
+		end
+		per = function(i)
+			return M.phys(I, i - 1) + 1
+		end
+	else
+		I.phys = hp.n_layer - (I.passes - 1) * (I.ce - I.cs)
+	end
 	for _, f in ipairs({ "rel", "extent", "rel_clip", "qk_clip", "log_floor", "log_alpha", "block", "conv",
 		"situ_beta", "situ_lb" }) do
 		if not I[f] then
@@ -77,13 +102,13 @@ function M.config(hp, k)
 	hp.norm_topk = true
 	hp.n_rot = 0
 	local swa = k("attention.sliding_window_pattern")
-	assert(type(swa) == "table" and #swa == hp.n_layer, a .. ": need a sliding_window_pattern entry per layer")
+	assert(type(swa) == "table" and #swa == per(hp.n_layer), a .. ": need a sliding_window_pattern entry per layer")
 	for i = 1, hp.n_layer do
 		local d = hp.layers[i]
-		d.swa = swa[i] == true or swa[i] == 1
+		d.swa = swa[per(i)] == true or swa[per(i)] == 1
 		d.D = hp.head_dim
-		d.Hkv = arr(kvh, i)
-		d.H = arr(heads, i)
+		d.Hkv = arr(kvh, per(i))
+		d.H = arr(heads, per(i))
 		d.n_rot = 0
 		d.freqs = false
 		d.ip = M.phys(I, i - 1)
@@ -171,13 +196,16 @@ local function load_phys(be, w, hp, i)
 	end
 	if I.passes > 1 and i >= I.cs and i < I.ce then
 		P.ctrl = {}
-		for c, name in ipairs(CTRL) do
+		local names = CTRL[hp.arch]
+		for c, name in ipairs(names) do
 			P.ctrl[c] = {
-				down = get("loop_" .. name .. "_down.weight"),
-				gain = get("loop_" .. name .. "_gain.weight"),
-				forget = get("loop_" .. name .. "_forget.weight"),
+				down = get(names.fmt:format(name, "down")),
+				gain = get(names.fmt:format(name, "gain")),
+				forget = get(names.fmt:format(name, "forget")),
 			}
 		end
+		-- inkling2_loop: the q, k, v and ffn message queries, (4, E)
+		P.msg_query = opt("loop_msg_query.weight")
 	end
 	return P
 end
@@ -204,7 +232,7 @@ function M.load(be, path, opts, info, hp)
 	m.output = get("output.weight")
 	m.output_norm = get("output_norm.weight")
 	m.output_res_query = get("output_res_query.weight")
-	if I.passes > 1 then
+	if I.passes > 1 and hp.arch == "inkling2" then
 		m.loop_res_query = get("loop_res_query.weight")
 		m.loop_kv_res_query = get("loop_kv_res_query.weight")
 	end
@@ -727,7 +755,9 @@ function M.forward(self, g, inp)
 					blocks, cur = copy(pre_blocks), pre_cur
 				end
 			end
-			if pass > 0 then
+			if pass > 0 and L.msg_query then
+				msgs = mix(g, hp, inp.mix_cache, bank, bank_last, L.msg_query)
+			elseif pass > 0 then
 				local rw = 2 * (ip - I.cs)
 				local f4 = lgml.row_size("f32", E)
 				local qa = g:view(self.loop_res_query, { 2, E }, { f4 }, rw * f4)
