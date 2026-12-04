@@ -1,6 +1,6 @@
 -- Chat template and tool-call parser tests. Output is TAP.
--- Fixtures in test/chat/ (Qwen3), test/chat/gemma4/ and
--- test/chat/qwen35/ hold llama-server /apply-template requests (.json)
+-- Fixtures in test/chat/ (Qwen3), test/chat/gemma4/, test/chat/qwen35/
+-- and test/chat/qwen4/ hold llama-server /apply-template requests (.json)
 -- and the prompt it returned (.txt).
 local dir = (arg and arg[0] or ""):match("^(.*)/[^/]*$") or "."
 package.path = dir .. "/../lua/?.lua;" .. dir .. "/../lua/?/init.lua;" .. package.path
@@ -203,9 +203,35 @@ local function test_qwen35_fixtures(sub, variant)
 	end
 end
 
+-- Fixtures in qwen4/: the qwen35 effort requests and a few more,
+-- rendered by llama-server with the Qwen4 template.
+local function test_qwen4_fixtures()
+	local qwen4 = require("lgml.chat.qwen4")
+	local names = fixtures("chat/qwen4")
+	ok(#names >= 30, "at least 30 qwen4 fixtures")
+	for _, name in ipairs(names) do
+		local req = decode(slurp(dir .. "/chat/qwen4/" .. name .. ".json"))
+		local kw = req.chat_template_kwargs or {}
+		local last = req.messages[#req.messages]
+		local good, got = pcall(qwen4.render, req.messages, {
+			tools = req.tools,
+			add_generation_prompt = req.add_generation_prompt ~= false,
+			enable_thinking = kw.enable_thinking,
+			reasoning_effort = kw.reasoning_effort,
+			preserve_thinking = kw.preserve_thinking,
+			continue_final_message = req.continue_final_message or last.role == "assistant",
+		})
+		local want = slurp(dir .. "/chat/qwen4/" .. name .. ".txt")
+		if not ok(good and got == want, "qwen4 render " .. name) then
+			diff(name, good and got or tostring(got), want)
+		end
+	end
+end
+
 -- Fixtures in granite/: the qwen35 requests, rendered by llama-server
 -- with the Granite 4.2 template.
 local function test_granite_fixtures()
+test_qwen4_fixtures()
 	local granite = require("lgml.chat.granite")
 	local names = fixtures("chat/granite")
 	ok(#names >= 30, "at least 30 granite fixtures")

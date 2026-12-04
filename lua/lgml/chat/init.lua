@@ -11,7 +11,7 @@ local M = {}
 
 --- Family module names by family name.
 M.families = {
-	qwen3 = "lgml.chat.qwen3", qwen35 = "lgml.chat.qwen35", gemma4 = "lgml.chat.gemma4",
+	qwen3 = "lgml.chat.qwen3", qwen35 = "lgml.chat.qwen35", qwen4 = "lgml.chat.qwen4", gemma4 = "lgml.chat.gemma4",
 	llada = "lgml.chat.llada", granite = "lgml.chat.granite", inkling2 = "lgml.chat.inkling2",
 }
 
@@ -24,7 +24,7 @@ end
 
 --- Finds the chat family for gguf metadata.
 -- @tparam table meta the gguf metadata
--- @treturn[1] string the family name: `"qwen3"`, `"qwen35"`,
+-- @treturn[1] string the family name: `"qwen3"`, `"qwen35"`, `"qwen4"`,
 -- `"gemma4"`, `"llada"`, `"granite"` or `"inkling2"`
 -- @treturn[2] nil
 -- @treturn[2] string an error message
@@ -35,6 +35,10 @@ function M.detect(meta)
 	-- Granite 4 writes the Qwen3.5 calls with its own tool JSON macro.
 	if (arch == "granite" and (tpl == "" or chatml)) or (chatml and has(tpl, "macro tool_to_json")) then
 		return "granite"
+	end
+	-- Qwen4 templates write the same calls, with results in tool turns.
+	if chatml and has(tpl, "<function=") and has(tpl, "<|im_start|>tool") then
+		return "qwen4"
 	end
 	-- Qwen3.5 templates write XML <function=...> calls and think blocks.
 	-- Qwen3-Coder templates also use <function=...> but differ.
