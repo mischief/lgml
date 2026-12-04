@@ -231,7 +231,8 @@ struct tokenizer {
 	int		 nfc;		/* normalize text to NFC first */
 	uint8_t		*strip;		/* STRIP_ bits by token, or NULL */
 	uint16_t	 letters;	/* flags that count as \p{L}: qwen35 adds \p{M} */
-	int32_t		*phash;	/* llama3: normal piece bytes to id + 1 */
+	int		 whole;		/* use a whole pre-token when the vocab has it */
+	int32_t		*phash;	/* whole: normal piece bytes to id + 1 */
 	uint32_t	 pmask;
 
 	/* gemma4: one-character tokens and newline runs by raw text. */
@@ -326,7 +327,7 @@ hash_pair(uint64_t key, uint32_t mask)
 }
 
 /*
- * llama3 uses a whole pre-token as one token when the vocab has it
+ * llama3 and qwen4 use a whole pre-token as one token when the vocab has it
  * (llama.cpp ignore_merges). Index normal pieces by their bytes.
  */
 static int
@@ -1192,6 +1193,7 @@ tok_load(struct tokenizer *t, const struct tok_src *src)
 		t->max_digits = 0;
 	else if (pre != NULL && (strcmp(pre, "qwen2") == 0 ||
 	    strcmp(pre, "deepseek-r1-qwen") == 0 || strcmp(pre, "qwen35") == 0 ||
+	    strcmp(pre, "qwen4") == 0 ||
 	    strcmp(pre, "bailingmoe") == 0 || strcmp(pre, "bailingmoe2") == 0 ||
 	    strcmp(pre, "llada-moe") == 0))
 		t->max_digits = 1;
@@ -1204,11 +1206,12 @@ tok_load(struct tokenizer *t, const struct tok_src *src)
 	else if (pre != NULL && (strcmp(pre, "gpt-4o") == 0 || strcmp(pre, "inkling2") == 0))
 		t->gpt4o = 1;
 	else
-		return "unsupported tokenizer.ggml.pre (need gpt2, granite-docling, qwen2, qwen35, "
+		return "unsupported tokenizer.ggml.pre (need gpt2, granite-docling, qwen2, qwen35, qwen4, "
 		    "llama-bpe, gpt-4o or inkling2)";
 	t->letters = UF_LETTER;
-	if (pre != NULL && strcmp(pre, "qwen35") == 0)
+	if (pre != NULL && (strcmp(pre, "qwen35") == 0 || strcmp(pre, "qwen4") == 0))
 		t->letters |= UF_MARK;
+	t->whole = t->max_digits == 3 || (pre != NULL && strcmp(pre, "qwen4") == 0);
 	t->nfc = src->nfc;
 	if (n < 256 || n > INT32_MAX / 4)
 		return "bad vocab size";
@@ -1300,7 +1303,7 @@ tok_load(struct tokenizer *t, const struct tok_src *src)
 	}
 	t->off[n] = (uint32_t)pos;
 	err = load_spec(t);
-	if (err == NULL && t->max_digits == 3 && !piece_index(t))
+	if (err == NULL && t->whole && !piece_index(t))
 		err = "out of memory";
 
 done:
