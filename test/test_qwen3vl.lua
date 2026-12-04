@@ -333,6 +333,14 @@ do
 	    delta(14) == -3, "an image takes max(nx, ny) positions")
 	local q = { 1, "img:c:1", "img:c:2", 2 }
 	ok(engine.pos_deltas(q)(4) == 0, "images without a grid keep text positions")
+	local at = engine.rope_at(p, delta)
+	local function is(pos, t, h, w)
+		local a1, b1, c1 = at(pos)
+		return a1 == t and b1 == h and c1 == w
+	end
+	ok(is(0, 0, 0, 0) and is(2, 2, 2, 2) and is(3, 2, 2, 3) and is(7, 2, 3, 4) and is(8, 5, 5, 5) and
+	    is(9, 6, 6, 6) and is(12, 6, 9, 6) and is(13, 10, 10, 10) and is(20, 17, 17, 17),
+	    "rope_at gives the t, h and w positions of text and image entries")
 end
 
 -- A tiny qwen35: text passes with and without rope sections, M-RoPE

@@ -2180,8 +2180,18 @@ end
 
 -- beta and alpha (n, Hv). The fused ssm_ba holds [beta | alpha] per key
 -- head, for that head's value heads.
+-- Columns off+1 .. off+w of an (n, W) node, contiguous.
+local function cols(g, t, off, w)
+	local n = t:shape()[1]
+	return g:cont(g:view(t, { n, w }, { t:strides()[1] }, lgml.row_size("f32", off)))
+end
+
 local function beta_alpha(g, hp, L, x, n)
-	if not L.ba then
+	if L.beta_alpha then
+		local nv = hp.n_v_heads
+		local y = mm(g, L, "beta_alpha", x)
+		return cols(g, y, 0, nv), cols(g, y, nv, nv)
+	elseif not L.ba then
 		return mm(g, L, "beta", x), mm(g, L, "alpha", x)
 	end
 	local nk, nv = hp.n_k_heads, hp.n_v_heads
@@ -2220,7 +2230,10 @@ local function linear_attention(hp, g, inp, L, il, x, taps, sfx)
 	local kd, vd, cd = nk * hk, nv * hv, conv_dim(hp)
 	local f4 = lgml.row_size("f32", 1)
 	local qkv, z
-	if L.qkv then
+	if L.qkvz then
+		local y = mm(g, L, "qkvz", x)
+		qkv, z = cols(g, y, 0, cd), cols(g, y, cd, vd)
+	elseif L.qkv then
 		qkv, z = mm(g, L, "qkv", x), mm(g, L, "qkv_gate", x)
 	else
 		qkv, z = split_qkvz(g, hp, L, x, n)

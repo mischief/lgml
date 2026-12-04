@@ -613,7 +613,7 @@ guesses gives k + 1 tokens.
   earlier place in the prompt or the reply and guesses the tokens that
   followed there. It gains most when the reply repeats the prompt, as
   in code edits.
-- A Qwen3.8-Flash-Next model (gguf arch qwen4exp) or a Qwen3.5 model
+- A Qwen4 or Qwen3.8-Flash-Next model (gguf arch qwen4exp) or a Qwen3.5 model
   with an MTP layer (gguf arch qwen35) drafts with its MTP head first:
   one more layer that guesses tokens from the state of the last layer,
   each guess from the one before. A guess below the gate probability

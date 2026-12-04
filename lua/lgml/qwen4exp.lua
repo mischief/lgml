@@ -117,16 +117,29 @@ function M.load_layer(w, hp, i)
 	end
 	local d = hp.layers[i]
 	local L = { recr = d.recr, D = d.D, Hkv = d.Hkv, n_rot = d.n_rot, base = d.base, idx = d.idx, ple = d.ple }
+	-- Newer files join down and inject, qkv and gate, beta and alpha:
+	-- one matmul each, split after.
 	for _, part in ipairs({ "attn", "ffn" }) do
-		for _, f in ipairs({ "norm", "down", "up", "inject" }) do
-			L["hc_" .. part .. "_" .. f] = get("hc_" .. part .. "_" .. f .. ".weight")
+		local h = "hc_" .. part .. "_"
+		L[h .. "norm"] = get(h .. "norm.weight")
+		L[h .. "up"] = get(h .. "up.weight")
+		L[h .. "di"] = w:get(p .. h .. "down_inject.weight")
+		if not L[h .. "di"] then
+			L[h .. "down"] = get(h .. "down.weight")
+			L[h .. "inject"] = get(h .. "inject.weight")
 		end
 	end
 	if d.recr then
-		L.qkv = get("attn_qkv.weight")
-		L.qkv_gate = get("attn_gate.weight")
-		L.beta = get("ssm_beta.weight")
-		L.alpha = get("ssm_alpha.weight")
+		L.qkvz = w:get(p .. "attn_qkv_gate.weight")
+		if not L.qkvz then
+			L.qkv = get("attn_qkv.weight")
+			L.qkv_gate = get("attn_gate.weight")
+		end
+		L.beta_alpha = w:get(p .. "ssm_beta_alpha.weight")
+		if not L.beta_alpha then
+			L.beta = get("ssm_beta.weight")
+			L.alpha = get("ssm_alpha.weight")
+		end
 		L.conv = get("ssm_conv1d.weight")
 		L.dt = get("ssm_dt.bias")
 		L.a = get("ssm_a")
@@ -585,7 +598,7 @@ function M.seq_leaves(self, b, span)
 	local nb = (b.n + I.ratio - 2) // I.ratio + 1
 	b.qsa_blk = self.be:tensor("i32", { nb })
 	b.qsa_blk_rows = self.be:tensor("i64", { nb })
-	b.qsa_blk_pos = self.be:tensor("i32", { nb })
+	b.qsa_blk_pos = self.be:tensor("i32", { self.hp.qsa_mrope and 4 * nb or nb })
 	b.qsa_sparse = span // I.ratio > I.top_k // I.ratio
 end
 
@@ -659,16 +672,32 @@ function M.fill(self, inp, b, c, ids, n_past, lo, off)
 		local R = hp.idx.ratio
 		assert(lo % R == 0 and (not c.pool or c.pool.block % R == 0), "qsa: blocks must align")
 		local cells = T().cells(c, n_past, n)
-		local blk, pos = {}, {}
+		local blk, first = {}, {}
 		for k = 1, n do
 			local j = cells[k] // R
 			if blk[#blk] ~= j then
 				blk[#blk + 1] = j
-				pos[#pos + 1] = n_past + k - 1 - (n_past + k - 1) % R
+				first[#first + 1] = n_past + k - 1 - (n_past + k - 1) % R
 			end
 		end
-		for k = #blk + 1, b.qsa_blk:shape()[1] do
-			blk[k], pos[k] = blk[k - 1], pos[k - 1]
+		local nb = b.qsa_blk:shape()[1]
+		for k = #blk + 1, nb do
+			blk[k], first[k] = blk[k - 1], first[k - 1]
+		end
+		-- With images, c.rope_at gives the t, h and w rope positions of
+		-- a position; see `lgml.engine`.
+		local pos = {}
+		for k = 1, nb do
+			if hp.qsa_mrope then
+				local d = first[k] + (c.pos_delta or 0)
+				local t, h, w = d, d, d
+				if c.rope_at then
+					t, h, w = c.rope_at(first[k])
+				end
+				pos[k], pos[nb + k], pos[2 * nb + k], pos[3 * nb + k] = t, h, w, 0
+			else
+				pos[k] = first[k] + (c.pos_delta or 0)
+			end
 		end
 		b.qsa_blk:set(blk)
 		b.qsa_blk_rows:set(blk)
@@ -709,16 +738,26 @@ end
 -- Mix the hc streams x (n, hc, E) into one (n, E), and give the
 -- (n, hc) inject weights / hc when wi is set. wn holds the norm weights
 -- / hc (see fold_hc): the down input, the mean and inject take 1 / hc
--- from it.
-local function hc_mix(g, hp, x, wn, wd, wu, wi)
+-- from it. wdi, when set, holds the rows of wd and then of wi.
+local function hc_mix(g, hp, x, wn, wd, wu, wi, wdi)
 	local n, E, HC = x:shape()[1], hp.n_embd, hp.hc
 	local xn = g:mul(g:rms_norm(x, hp.eps), g:reshape(wn, { HC, E }))
 	xn = g:reshape(xn, { n, HC * E })
-	local lo = g:silu(g:mul_mat(wd, xn))
+	local lo, inj
+	if wdi then
+		local y = g:mul_mat(wdi, xn)
+		local R, st = y:shape()[2] - HC, y:strides()
+		lo = g:cont(g:view(y, { n, R }, { st[1] }))
+		inj = g:cont(g:view(y, { n, HC }, { st[1] }, lgml.row_size("f32", R)))
+	else
+		lo = g:mul_mat(wd, xn)
+		inj = wi and g:mul_mat(wi, xn)
+	end
+	lo = g:silu(lo)
 	local gate = g:mul_mat(wu, lo)
 	if fused() then
 		local x3 = g:reshape(xn, { n, HC, E })
-		return g:hc_mean(x3, g:reshape(gate, { n, HC, E })), wi and g:mul_mat(wi, xn)
+		return g:hc_mean(x3, g:reshape(gate, { n, HC, E })), inj
 	end
 	local gated = g:reshape(g:mul(xn, g:sigmoid(gate)), { n, HC, E })
 	local st = gated:strides()
@@ -729,7 +768,7 @@ local function hc_mix(g, hp, x, wn, wd, wu, wi)
 	if HC == 1 then
 		mixed = g:cont(mixed)
 	end
-	return mixed, wi and g:mul_mat(wi, xn)
+	return mixed, inj
 end
 
 -- Add the block output o (n, E) to each stream of res (n, hc, E),
@@ -828,7 +867,7 @@ end
 -- this pass wrote them, bkw the block keys (blocks, dim) after this
 -- pass wrote them. A span of at most top_k / ratio blocks (sparse
 -- false) gets the base mask.
-local function qsa_mask(g, hp, L, cur, pos, ikw, bkw, lo, span, mask, sparse, qw)
+local function qsa_mask(g, hp, L, cur, pos, mpos, ikw, bkw, lo, span, mask, sparse, qw)
 	local I = hp.idx
 	local R, P, K = I.ratio, span // I.ratio, I.top_k // I.ratio
 	-- The dense mask does not read the keys. Expand the writes, or later
@@ -840,6 +879,9 @@ local function qsa_mask(g, hp, L, cur, pos, ikw, bkw, lo, span, mask, sparse, qw
 	end
 	local n = cur:shape()[1]
 	local rope = { mode = hp.rope_mode, base = L.base, n_dims = L.n_rot, n_ctx_orig = hp.rope_ctx }
+	if mpos then
+		rope.mode, rope.sections, pos = hp.rope_multi, hp.sections, mpos
+	end
 	local f2 = lgml.row_size("f16", I.dim)
 	local pk = g:view(bkw, { P, 1, I.dim }, { f2, f2 }, lo // R * f2)
 	local q = g:reshape(g:mul_mat(L.idx_q, cur), { n, I.heads, I.dim })
@@ -881,6 +923,9 @@ local function block_keys(g, hp, L, ikw, xb, b)
 	end
 	bk = g:mul(g:rms_norm(g:scale(bk, 1 / R), hp.eps), L.idx_k_norm)
 	local rope = { mode = hp.rope_mode, base = L.base, n_dims = L.n_rot, n_ctx_orig = hp.rope_ctx }
+	if hp.qsa_mrope then
+		rope.mode, rope.sections = hp.rope_multi, hp.sections
+	end
 	bk = g:cast(g:rope(g:reshape(bk, { nb, 1, D }), b.qsa_blk_pos, rope), "f16")
 	return g:set_rows(g:reshape(xb, { rows, D }), g:reshape(bk, { nb, D }), b.qsa_blk_rows)
 end
@@ -890,7 +935,7 @@ end
 local function qsa_layer(self, g, inp, L, il, cur, shared)
 	local hp = self.hp
 	local tr = T()
-	local q, k, v, gate = tr.qkv(g, hp, L, cur, inp.pos)
+	local q, k, v, gate = tr.qkv(g, hp, L, cur, inp.pos, inp.mpos)
 	local a = inp
 	if L.idx then
 		local kraw = g:mul_mat(L.idx_k, cur)
@@ -903,7 +948,7 @@ local function qsa_layer(self, g, inp, L, il, cur, shared)
 				local ci = g:cont(rows_of(g, cur, b.off, b.n))
 				local pi = g:cont(rows_of(g, inp.pos, b.off, b.n))
 				local wi = g:cont(rows_of(g, inp.qsa_w, b.off, b.n))
-				local m = qsa_mask(g, hp, L, ci, pi, ikw, bkw, b.lo, b.n_attn, b.mask, b.qsa_sparse, wi)
+				local m = qsa_mask(g, hp, L, ci, pi, nil, ikw, bkw, b.lo, b.n_attn, b.mask, b.qsa_sparse, wi)
 				list[i] = setmetatable({ mask = m }, { __index = b })
 			end
 			a = setmetatable({ batch = list }, { __index = inp })
@@ -912,7 +957,7 @@ local function qsa_layer(self, g, inp, L, il, cur, shared)
 			local x = (c.pool or c).x
 			local ikw = g:set_rows(x[il], kraw, inp.rows)
 			local bkw = block_keys(g, hp, L, ikw, x[-il], inp)
-			local m = qsa_mask(g, hp, L, cur, inp.pos, ikw, bkw, inp.lo, inp.n_attn, inp.mask, inp.qsa_sparse,
+			local m = qsa_mask(g, hp, L, cur, inp.pos, inp.mpos, ikw, bkw, inp.lo, inp.n_attn, inp.mask, inp.qsa_sparse,
 			    inp.qsa_w)
 			a = setmetatable({ mask = m }, { __index = inp })
 		end
@@ -945,9 +990,9 @@ local function mtp_block(self, g, inp, ids, hin)
 	e = g:tile(g:reshape(e, { n, 1, E }), hin)
 	local h = g:mul(g:rms_norm(hin, hp.eps), g:reshape(L.hnorm, { HC, E }))
 	local res = g:mul_mat(L.eh_proj, g:concat(e, h, 3))
-	local cur, inj = hc_mix(g, hp, res, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject)
+	local cur, inj = hc_mix(g, hp, res, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, L.hc_attn_di)
 	res = hc_add(g, hp, res, qsa_layer(self, g, inp, L, mt.il, cur, {}), inj)
-	cur, inj = hc_mix(g, hp, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject)
+	cur, inj = hc_mix(g, hp, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, L.hc_ffn_di)
 	return hc_add(g, hp, res, moe(g, hp, L, cur), inj)
 end
 
@@ -997,7 +1042,7 @@ function M.forward(self, g, inp)
 		if L.ple then
 			res = ple_block(self, g, inp, L, res)
 		end
-		local cur, inj = hc_mix(g, hp, res, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject)
+		local cur, inj = hc_mix(g, hp, res, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, L.hc_attn_di)
 		local o
 		if L.recr then
 			local la = inp.batch and tr.linear_attention_batch or tr.linear_attention
@@ -1006,7 +1051,7 @@ function M.forward(self, g, inp)
 			o = qsa_layer(self, g, inp, L, il, cur, shared)
 		end
 		res = hc_add(g, hp, res, o, inj)
-		cur, inj = hc_mix(g, hp, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject)
+		cur, inj = hc_mix(g, hp, res, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, L.hc_ffn_di)
 		o = moe(g, hp, L, cur, taps, sfx)
 		taps["ffn_out" .. sfx] = o
 		res = hc_add(g, hp, res, o, inj)

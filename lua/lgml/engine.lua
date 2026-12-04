@@ -157,6 +157,7 @@ end
 local THINK = {
 	qwen3 = { "<think>", "</think>" },
 	qwen35 = { "<think>", "</think>" },
+	qwen4 = { "<think>", "</think>" },
 	gemma4 = { "<|channel>thought", "<channel|>" },
 }
 
@@ -170,6 +171,7 @@ local WRAP_UP = "\n\nConsidering the limited time by the user, I have to give th
 local THINK_END = {
 	qwen3 = "\n</think>\n\n",
 	qwen35 = "\n</think>\n\n",
+	qwen4 = "</think>",
 	gemma4 = "<channel|>",
 	inkling2 = "<|end_message|>",
 }
@@ -692,9 +694,12 @@ function E:load_vision(opts)
 		error(("%s: image embeddings have %d values; the model takes %d"):format(opts.mmproj,
 		    enc.hp.n_out, self.model.hp.n_embd))
 	end
-	-- qwen4exp builds its own layers, without M-RoPE positions.
-	if enc.mrope and (not self.model.hp.sections or self.model.hp.hc) then
+	if enc.mrope and not self.model.hp.sections then
 		error(("%s: the encoder needs a qwen35-family model with rope sections"):format(opts.mmproj))
+	end
+	-- qwen4exp ropes its QSA block keys at image positions too.
+	if enc.mrope and self.model.hp.hc then
+		self.model.hp.qsa_mrope = true
 	end
 	local im = self.family.image or enc.image
 	if not im then
@@ -1531,6 +1536,10 @@ local function thinking(req)
 	if type(k) == "table" and k.enable_thinking ~= nil then
 		return k.enable_thinking ~= false
 	end
+	-- Qwen4 templates take reasoning_effort "off".
+	if type(k) == "table" and k.reasoning_effort == "off" then
+		return false
+	end
 	return req.reasoning_effort ~= "none"
 end
 
@@ -1686,6 +1695,28 @@ local function pos_deltas(prompt)
 	end
 end
 E.pos_deltas, M.pos_deltas = pos_deltas, pos_deltas
+
+-- A function of a position s (from 0): the t, h and w rope positions of
+-- entry s + 1 of prompt, as `image_opts` gives them. Positions past the
+-- prompt are text. delta is from `pos_deltas`.
+local function rope_at(prompt, delta)
+	return function(s)
+		local v = prompt[s + 1]
+		local key, first
+		if type(v) == "string" then
+			key, first = v:match("^(.*):(%d+)$")
+		end
+		if not key then
+			local p = s + delta(math.min(s, #prompt))
+			return p, p, p
+		end
+		first = tonumber(first)
+		local start = s + 1 - first
+		local p0, nx = start + delta(start), key_grid(key)
+		return p0, p0 + (first - 1) // nx, p0 + (first - 1) % nx
+	end
+end
+E.rope_at, M.rope_at = rope_at, rope_at
 E.image_key = image_key
 
 --- Pass options for entries i..j of a prompt, all of one image: its
@@ -2169,7 +2200,7 @@ function E:fork_rows(n, prompts, ck, sink)
 					model:grow(c, n)
 					model.copy_block(cache.pool, cache.blocks[j + 1], c.blocks[j + 1], part)
 				end
-				c.n_past, c.pos_delta = n, cache.pos_delta
+				c.n_past, c.pos_delta, c.rope_at = n, cache.pos_delta, cache.rope_at
 				if ck then
 					model:restore(c, ck)
 				end
@@ -2239,7 +2270,7 @@ function E:prefill_batched(st, req, slot, prompt, from, stops, sink)
 	local i, c = from, 1
 	self:note(sink, slot, "prompt", from - 1, #prompt)
 	-- The prompt has no images: text positions are the cells.
-	slot.cache.pos_delta = nil
+	slot.cache.pos_delta, slot.cache.rope_at = nil, nil
 	while i <= #prompt do
 		local j = math.min(#prompt, i + self.ubatch - 1)
 		if stops[c] and stops[c] <= j then
@@ -2303,6 +2334,7 @@ function E:prefill(prompt, from, sink, extra)
 	end
 	self:note(sink, self.slot, "prompt", from - 1, #prompt)
 	local delta = self.vision and self.vision.mrope and pos_deltas(prompt)
+	self.cache.rope_at = delta and rope_at(prompt, delta) or nil
 	while i <= #prompt do
 		local j = math.min(#prompt, i + self.ubatch - 1)
 		if stops[c] and stops[c] <= j then
